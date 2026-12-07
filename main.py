@@ -5,6 +5,7 @@
 运行：python main.py（Python 3.10+，只用标准库）
 """
 
+import json
 import os
 import random
 import time
@@ -56,26 +57,45 @@ class Game:
         self.skins = self.ai.skins()
         self.skin_index = 0
         self.skin = self.skins[0]
-        self.best = 0
+        self.best = self.load_best()
         self.job = None          # 游戏节奏定时器
+        self.over_job = None     # 结束闪红延时
         self.toast_job = None    # 成就条消失定时器
 
         self.draw_frame()
         self.new_game()
 
     # ---------- 存档 ----------
+    def load_best(self):
+        try:
+            with open(os.path.join(DATA, "best.json"), encoding="utf-8") as f:
+                return int(json.load(f).get("best", 0))
+        except (OSError, ValueError, TypeError):
+            return 0
+
     def save_best(self):
-        if self.score > self.best:
-            self.best = self.score
+        if self.score <= self.best:
+            return
+        self.best = self.score
+        try:
+            with open(os.path.join(DATA, "best.json"), "w", encoding="utf-8") as f:
+                json.dump({"best": self.best}, f)
+        except OSError:
+            pass  # 只读目录下也不影响本局游戏
 
     # ---------- 局面 ----------
     def new_game(self):
         self.cancel()
-        self.canvas.delete("toast")
+        if self.over_job:
+            self.root.after_cancel(self.over_job)
+            self.over_job = None
+        self.canvas.delete("crash")
+        self.hide_toast()
         self.state = "ready"
         cx, cy = COLS // 2, ROWS // 2
         self.snake = [(cx, cy), (cx - 1, cy), (cx - 2, cy)]
         self.dir = (1, 0)
+        self.next_dir = None
         self.score = 0
         self.delay = 130
         self.food = self.spawn_food()
@@ -90,6 +110,12 @@ class Game:
                 for y in range(1, ROWS - 1)
                 if (x, y) not in self.snake]
         return random.choice(free) if free else (1, 1)
+
+    def next_achievement(self):
+        for item in self.ai.achievements():
+            if item["score"] > self.score:
+                return item
+        return None
 
     # ---------- 节奏 ----------
     def schedule(self):
@@ -152,9 +178,12 @@ class Game:
             self.start()
         if self.state != "playing":
             return
+        queued = self.next_dir or self.dir
+        if d == queued or d == (-queued[0], -queued[1]):
+            return
         if d == (-self.dir[0], -self.dir[1]):
             return
-        self.dir = d
+        self.next_dir = d
 
     def cycle_skin(self):
         self.skin_index = (self.skin_index + 1) % len(self.skins)
@@ -171,6 +200,10 @@ class Game:
         self.job = None
         if self.state != "playing":
             return
+        if self.next_dir:
+            self.dir = self.next_dir
+            self.next_dir = None
+
         hx, hy = self.snake[0]
         head = (hx + self.dir[0], hy + self.dir[1])
         if self.hit_wall(head) or head in self.snake[:-1]:
@@ -204,12 +237,15 @@ class Game:
         self.state = "over"
         self.save_best()
         self.update_hud()
-        self.canvas.delete("toast")
-        self.finish_over()
+        self.hide_toast()
+        self.draw_crash(head)
+        self.over_job = self.root.after(220, self.finish_over)
 
     def finish_over(self):
+        self.over_job = None
         if self.state != "over":
             return
+        self.canvas.delete("crash")
         lines = ["得分 %d    最高 %d" % (self.score, self.best),
                  "AI 提示 · " + self.ai.tip(),
                  ""]
@@ -235,7 +271,7 @@ class Game:
         c.create_text(self.w - 20, 48, text="T 切换皮肤", anchor="e", fill=DIM,
                       font=FONT_CN_S, tags="static")
         c.create_text(self.w / 2, self.h - 22,
-                      text="方向键 / WASD 转向 · 空格 暂停 · R 重开",
+                      text="方向键 / WASD 转向 · 空格 暂停 · R 重开 · T 换肤",
                       fill=DIM, font=FONT_CN_S, tags="static")
         for x in range(COLS):
             self.draw_block(x, 0, "static", wall=True)
@@ -297,19 +333,27 @@ class Game:
         for ex, ey in eyes:
             c.create_rectangle(ex, ey, ex + 5, ey + 5, fill="#ffffff", width=0, tags="dyn")
 
+    def draw_crash(self, head):
+        self.canvas.delete("crash")
+        x, y = head
+        x0, y0 = x * CELL + 2, TOP + y * CELL + 2
+        self.canvas.create_rectangle(x0, y0, x0 + CELL - 4, y0 + CELL - 4,
+                                     fill=RED, outline="#ffb3ae", width=2, tags="crash")
+
     def update_hud(self):
         c = self.canvas
         c.itemconfig(self.score_item, text=str(self.score))
         c.itemconfig(self.best_item, text=str(self.best))
         c.itemconfig(self.skin_item, text="皮肤 · " + self.skin["name"])
-        c.itemconfig(self.next_item, text="")
+        nxt = self.next_achievement()
+        c.itemconfig(self.next_item, text="下一成就 %d 分" % nxt["score"] if nxt else "成就全收集")
 
     # ---------- 覆盖层 ----------
     def overlay_ready(self):
         self.overlay(
             "霓虹贪吃蛇", "N E O N   S N A K E",
             ["方向键 / WASD 转向，空格 开始",
-             "R 重开 · 空格 暂停",
+             "R 重开 · T 换肤 · 空格 暂停",
              "",
              "皮肤 · %s    最高分 %d" % (self.skin["name"], self.best),
              "AI 提示 · " + self.ai.tip()],
@@ -318,7 +362,7 @@ class Game:
     def overlay(self, title, sub, lines, accent=TEXT):
         c = self.canvas
         c.delete("overlay")
-        c.delete("toast")
+        self.hide_toast()
         c.create_rectangle(0, TOP, self.w, TOP + ROWS * CELL, fill=BG, stipple="gray50",
                            width=0, tags="overlay")
         x = self.w / 2
@@ -340,15 +384,31 @@ class Game:
 
     def toast(self, text):
         c = self.canvas
-        c.delete("toast")
-        if self.toast_job:
-            self.root.after_cancel(self.toast_job)
-        x, y = self.w / 2, TOP + ROWS * CELL - 46
+        self.hide_toast()
+        x, y = self.w / 2, TOP + ROWS * CELL - 60
         c.create_rectangle(x - 272, y - 22, x + 272, y + 22, fill="#0b1020",
                            outline=WALL, width=1, tags="toast")
         c.create_text(x, y, text=text, fill=TEXT, font=FONT_CN, width=520,
                       justify="center", tags="toast")
-        self.toast_job = self.root.after(2600, lambda: c.delete("toast"))
+        self.toast_job = self.root.after(2600, self.hide_toast)
+
+    def hide_toast(self):
+        if self.toast_job:
+            try:
+                self.root.after_cancel(self.toast_job)
+            except tk.TclError:
+                pass
+            self.toast_job = None
+        self.canvas.delete("toast")
+
+
+def enable_dpi():
+    """Windows 高分屏下保持像素清晰。"""
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
 
 
 def center(root):
@@ -359,6 +419,7 @@ def center(root):
 
 
 def main():
+    enable_dpi()
     root = tk.Tk()
     Game(root)
     center(root)
