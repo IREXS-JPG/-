@@ -1,0 +1,2 @@
+# 运行时不需要第三方库，只用 Python 标准库（tkinter）。
+# 可选：开发期刷新 AI 文案时，用 Python 自带的 urllib 调用 API，同样无需安装。
